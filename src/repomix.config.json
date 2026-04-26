@@ -4,7 +4,7 @@
     "maxFileSize": 52428800
   },
   "output": {
-    "filePath": "code-course.md",
+    "filePath": "code-course-half-macroargs.md",
     "style": "markdown",
     "parsableStyle": false,
     "fileSummary": true,
