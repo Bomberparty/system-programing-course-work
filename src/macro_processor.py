@@ -79,12 +79,15 @@ class MacroProcessor:
             raise PassError(f"Некорректное имя макроса: {line.get_label()}")
         if FormatChecker.is_keyword(line.get_label()):
             raise PassError(f"Имя макроса зарезервировано: {line.get_label()}")
-        if len(line.get_args()):
-            print(line.get_args())
-            raise PassError("Ошибка: назначение аргументов макросу ещё не реализовано")
         if self.macro_table.has_macro(line.get_label()):
             raise PassError(f"Невозможно объявить макрос: найден макрос с именем {line.get_label()}")
+        
         self.macro_table.add_macro(line.get_label())
+        self.macro_table.get_macro(line.get_label()).params = line.get_args()
+        
+        if line.get_args():
+            raise PassError(f"Dev: аргмуенты макроса {line.get_label()}: {self.macro_table.get_macro(line.get_label()).params}")
+        
         self.cur_macro = line.get_label()
 
     def __process_mend_first(self, line: ParsedLine):
