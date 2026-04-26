@@ -80,7 +80,8 @@ class MacroProcessor:
         if FormatChecker.is_keyword(line.get_label()):
             raise PassError(f"Имя макроса зарезервировано: {line.get_label()}")
         if len(line.get_args()):
-            raise PassError("Нельзя назначать макросу аргументы")
+            print(line.get_args())
+            raise PassError("Ошибка: назначение аргументов макросу ещё не реализовано")
         if self.macro_table.has_macro(line.get_label()):
             raise PassError(f"Невозможно объявить макрос: найден макрос с именем {line.get_label()}")
         self.macro_table.add_macro(line.get_label())
