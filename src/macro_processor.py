@@ -1,0 +1,408 @@
+from typing import Optional
+from enum import Enum
+
+from src.exceptions import PassError
+from src.format_checker import FormatChecker
+from src.macro_table import MacroTable
+from src.parsed_line import ParsedLine
+from src.parser import Parser
+
+IF_OPS = {
+    '==': lambda a, b: a == b,
+    '!=': lambda a, b: a != b,
+    '>': lambda a, b: a > b,
+    '<': lambda a, b: a < b,
+    '>=': lambda a, b: a >= b,
+    '<=': lambda a, b: a <= b,
+}
+
+
+class IfOperation(Enum):
+    IF = 1
+    ELSE = 2
+
+
+class MacroProcessor:
+    global_vars: dict[str, Optional[int]]
+    label_counters: dict[str, int]
+    current_labels: dict[str, str]
+    result: list[ParsedLine]
+    if_stack: list[tuple[IfOperation, Optional[bool]]]
+    defined_labels: list[str]
+    used_labels: list[str]
+
+    def __init__(self, source_code: list[str]):
+        self.macro_table = MacroTable()
+        self.global_vars = {}
+        self.label_counters = {}
+        self.level = 0
+        self.output = ""
+        self.has_end = False
+        self.cur_macro = ''
+        self.source_code = source_code
+        self.result = []
+        self.current_labels = {}
+        self.if_stack = []
+
+    def copy(self):
+        obj = MacroProcessor(self.source_code)
+        obj.macro_table = self.macro_table.copy()
+        return obj
+
+    def first_pass(self):
+        self.has_end = False
+        for idx, line in enumerate(self.source_code):
+            parsed_line = Parser.parse_line(line)
+            if parsed_line is None:
+                continue
+            try:
+                self.__first_pass_process_row(parsed_line)
+                if self.has_end:
+                    break
+            except PassError as e:
+                raise PassError(f"Строка {idx+1}: {e.get_msg()}")
+        if not self.has_end:
+            raise PassError("Отсутствует директива END")
+
+    def __process_end_first(self, line: ParsedLine):
+        if self.level != 0:
+            raise PassError("Найдена директива 'END' внутри макроса")
+        self.has_end = True
+
+    def __process_macro_first(self, line: ParsedLine):
+        self.level += 1
+        if self.level > 1:
+            return self.__process_other_first(line)
+        if not line.get_label():
+            raise PassError("Не задано имя макроса")
+        if not FormatChecker.is_name(line.get_label()):
+            raise PassError(f"Некорректное имя макроса: {line.get_label()}")
+        if FormatChecker.is_keyword(line.get_label()):
+            raise PassError(f"Имя макроса зарезервировано: {line.get_label()}")
+        if len(line.get_args()):
+            raise PassError("Нельзя назначать макросу аргументы")
+        if self.macro_table.has_macro(line.get_label()):
+            raise PassError(f"Невозможно объявить макрос: найден макрос с именем {line.get_label()}")
+        self.macro_table.add_macro(line.get_label())
+        self.cur_macro = line.get_label()
+
+    def __process_mend_first(self, line: ParsedLine):
+        self.level -= 1
+        if line.get_label():
+            raise PassError("Нельзя ставить метку перед директивой MEND")
+        if line.get_args():
+            raise PassError("У директивы MEND не должно быть операндов")
+        if self.level < 0:
+            raise PassError("Количество MEND превышает MACRO")
+        if self.level > 0:
+            macro = self.macro_table.get_macro(self.cur_macro)
+            macro.add_line(line)
+        else:
+            self.cur_macro = ''
+
+    def __process_other_first(self, line: ParsedLine):
+        if self.level > 0:
+            self.macro_table.get_macro(self.cur_macro).add_line(line)
+
+    def __first_pass_process_row(self, line: ParsedLine, is_inner: bool = False):
+        if line.get_command() == "END":
+            self.__process_end_first(line)
+        elif line.get_command() == "MACRO":
+            self.__process_macro_first(line)
+        elif line.get_command() == "MEND":
+            self.__process_mend_first(line)
+        elif not is_inner and line.get_command() and self.level == 0 in ['IF', 'ELSE', 'ENDIF']:
+            raise PassError(f"Нельзя использовать директивы условной макрогенериции не внутри макроса")
+        else:
+            self.__process_other_first(line)
+
+    def second_pass(self):
+        self.has_end = False
+        for idx, line in enumerate(self.source_code):
+            parsed_line = Parser.parse_line(line)
+            if parsed_line is None:
+                continue
+            try:
+                self.__second_pass_process_row(parsed_line)
+                if self.has_end:
+                    break
+            except PassError as e:
+                raise PassError(f"Строка {idx+1}: {e.get_msg()}")
+
+    def __second_pass_process_row(self, line: ParsedLine, is_inner: bool = False):
+        if line.get_command() == "MACRO":
+            if self.if_stack:
+                raise PassError("Не разрешается объявления макроса внутри IF-ELSE-ENDIF")
+            self.level += 1
+            return
+        if line.get_command() == 'MEND':
+            self.level -= 1
+            return
+        if line.get_command() == 'END':
+            self.__process_end_first(line)
+            self.result.append(line)
+            return
+        if self.level > 0:
+            return
+
+        if line.get_command() == "IF":
+            return self.__process_if_second(line)
+        if line.get_command() == "ELSE":
+            return self.__process_else(line)
+        if line.get_command() == "ENDIF":
+            return self.__process_endif(line)
+        if not self.__is_in_if_or_output():
+            return
+
+        if line.get_command() == 'GLOBAL':
+            return self.__process_global_second(line)
+        if line.get_command() == 'SET':
+            return self.__process_set_second(line)
+        if line.get_command() == 'INC':
+            return self.__process_inc_second(line)
+        if self.macro_table.has_macro(line.get_command()):
+            if is_inner:
+                raise PassError("Макровызовы внутри макросов запрещены")
+            return self.__process_call_second(line)
+        self.__process_other_second(line)
+
+    def __process_global_second(self, line: ParsedLine):
+        if line.get_label():
+            raise PassError("Нельзя указывать метку при объявлении глобальной переменной")
+        if len(line.get_args()) > 2:
+            raise PassError("Слишком много аргументов у GLOBAL")
+        if len(line.get_args()) == 0:
+            raise PassError("Отсутствует имя глобальной переменной")
+        if not FormatChecker.is_name(line.get_args()[0]):
+            raise PassError("Неверный формат глобальной переменной")
+        if len(line.get_args()) == 2 and not FormatChecker.is_number(line.get_args()[1]):
+            raise PassError("Значение глобальной переменной должно быть целочисленным значением")
+        if FormatChecker.is_keyword(line.get_label()):
+            raise PassError(f"Имя глобальной переменной зарезервировано: {line.get_label()}")
+        if self.macro_table.has_macro(line.get_args()[0]):
+            raise PassError(f"Конфликт имени с макросом f{line.get_args()[0]}")
+        if line.get_args()[0] in self.global_vars:
+            raise PassError(f"Переменная {line.get_args()[0]} уже объявлена")
+        self.global_vars[line.get_args()[0]] = None
+        if len(line.get_args()) == 2:
+            self.global_vars[line.get_args()[0]] = int(line.get_args()[1])
+
+    def __process_set_second(self, line: ParsedLine):
+        if line.get_label():
+            raise PassError("Метка у директивы SET должна отсутствовать")
+        if len(line.get_args()) != 2:
+            raise PassError("Неверное количество операндов у SET (должно быть 2)")
+        name = line.get_args()[0]
+        value = line.get_args()[1]
+        if not FormatChecker.is_name(name):
+            raise PassError("Неверный формат глобальной переменной")
+        if FormatChecker.is_keyword(name):
+            raise PassError(f"Имя глобальной переменной зарезервировано: {name}")
+        if name not in self.global_vars:
+            raise PassError(f"Глобальная переменная {name} не найдена")
+        if not FormatChecker.is_number(value):
+            raise PassError(f"Новое значение переменной {name} должно быть целочисленным")
+        self.global_vars[name] = int(value)
+
+    def __process_inc_second(self, line: ParsedLine):
+        if line.get_label():
+            raise PassError("Метка у директивы INC должна отсутствовать")
+        if len(line.get_args()) > 2:
+            raise PassError("Лишние операнды у директивы INC")
+        if len(line.get_args()) == 0:
+            raise PassError("Не задано имя глобальной переменной")
+        name = line.get_args()[0]
+        if not FormatChecker.is_name(name):
+            raise PassError("Неверный формат глобальной переменной")
+        if FormatChecker.is_keyword(name):
+            raise PassError(f"Имя глобальной переменной зарезервировано: {name}")
+        if name not in self.global_vars:
+            raise PassError(f"Глобальная переменная {name} не найдена")
+        self.global_vars[name] += 1
+
+    def __process_call_second(self, line: ParsedLine):
+        if line.get_label():
+            raise PassError("Нельзя использовать метки при макровызове")
+        if line.get_args():
+            raise PassError("Лишние аргументы у макроса")
+        macro = self.macro_table.get_macro(line.get_command())
+        old_level = self.level
+        old_current_labels = self.current_labels
+        self.current_labels = {}
+        self.defined_labels = []
+        self.used_labels = []
+        self.level = 0
+        self.if_stack = []
+        body = macro.body
+        for inner_line in body:
+            self.__preprocess_inner_line_second(inner_line)
+        for inner_line in body:
+            self.__preprocess_collect_label(inner_line)
+        for inner_line in body:
+            self.__second_pass_process_row(inner_line, is_inner=True)
+        if len(self.if_stack):
+            raise PassError("Не найден ENDIF")
+        for used_label in self.used_labels:
+            if used_label not in self.defined_labels:
+                raise PassError(f"Обнаружено использование необъявленной метки {used_label}")
+        self.level = old_level
+        self.current_labels = old_current_labels
+        self.defined_labels = []
+        self.used_labels = []
+
+    def __preprocess_inner_line_second(self, line: ParsedLine):
+        if line.get_command() == "MACRO":
+            self.__process_macro_first(line)
+        elif line.get_command() == "MEND":
+            self.__process_mend_first(line)
+        else:
+            self.__process_other_first(line)
+
+    def __preprocess_collect_label(self, line: ParsedLine):
+        if line.get_command() == "MACRO":
+            self.level += 1
+            return
+        if line.get_command() == "MEND":
+            self.level -= 1
+            return
+        if self.level > 0:
+            return
+        if FormatChecker.is_keyword(line.get_command()):
+            return
+        if self.macro_table.has_macro(line.get_command()):
+            return
+        if not line.get_label():
+            return
+        if line.get_label() in self.current_labels:
+            return
+            # raise PassError(f"Повторное использование метки {line.get_label()} внутри макроса")
+        count = self.label_counters.get(line.get_label(), 0) + 1
+        self.label_counters[line.get_label()] = count
+        self.current_labels[line.get_label()] = f"{line.get_label()}_GENERATED_{count}"
+
+    def __process_other_second(self, line: ParsedLine):
+        command = line.get_command()
+        if not FormatChecker.is_name(command):
+            raise PassError(f"Некорректное имя МКОП: {command}")
+        if command in self.global_vars:
+            raise PassError(f"МКОП '{command}' совпадает с именем глобальной переменной")
+        if len(line.get_args()) > 2:
+            raise PassError(f"Слишком много операндов")
+        if line.get_label():
+            if not FormatChecker.is_name(line.get_label()):
+                raise PassError("Некорректное название метки")
+            if FormatChecker.is_keyword(line.get_label()):
+                raise PassError("Использование ключевого слова в качестве метки")
+            if line.get_label() in self.global_vars:
+                raise PassError("Использование глобальной переменной в качестве метки")
+            if self.macro_table.has_macro(line.get_label()):
+                raise PassError("Использование макроса в качестве метки")
+        args = []
+        for arg in line.get_args():
+            if FormatChecker.is_keyword(arg):
+                raise PassError(f"Использование ключевого слова '{arg}' в качестве операнда")
+            if self.macro_table.has_macro(arg):
+                raise PassError(f"Использование макроса '{arg}' в качестве операнда")
+            if arg in self.global_vars:
+                if self.global_vars[arg] is None:
+                    raise PassError(f"Переменной {arg} не присвоено значение")
+                args.append(self.global_vars[arg])
+            elif arg in self.current_labels:
+                args.append(self.current_labels[arg])
+                self.used_labels.append(arg)
+            else:
+                args.append(arg)
+        if line.get_label() in self.current_labels:
+            if line.get_label() in self.defined_labels:
+                raise PassError(f"Повторное объявление метки {line.get_label()} внутри макроса")
+            self.defined_labels.append(line.get_label())
+        if not FormatChecker.is_assembler_word(line.get_command()):
+            raise PassError(f"Неизвестный МКОП {line.get_command()}")
+
+        final_line = ParsedLine(
+            self.current_labels.get(line.get_label(), line.get_label()),
+            line.get_command(),
+            args,
+            line.get_source()
+        )
+
+        self.result.append(final_line)
+
+    def get_result(self) -> list[str]:
+        result = []
+        for line in self.result:
+            final_line = line.get_command()
+            if line.get_label():
+                final_line = f"{line.get_label()}: " + final_line
+            result.append(" ".join([final_line, *(map(str, line.get_args()))]))
+        return result
+
+    def get_global_vars(self) -> list[tuple[str, Optional[str]]]:
+        res = []
+        for name, value in self.global_vars.items():
+            res.append((name, value))
+        return res
+
+    def __process_if_second(self, line: ParsedLine):
+        if not self.__is_in_if_or_output():
+            self.if_stack.append((IfOperation.IF, None))
+            return False
+        if line.get_label():
+            raise PassError("Нельзя указывать метку в IF")
+        if len(line.get_args()) < 3:
+            raise PassError("Не хватает операндов в IF")
+        if len(line.get_args()) > 3:
+            raise PassError("Слишком много операндов в IF")
+        left_raw, op, right_raw = line.get_args()
+        if op not in IF_OPS:
+            raise PassError(f"Неизвестный логический оператор {op}")
+
+        if FormatChecker.is_number(left_raw):
+            left = int(left_raw)
+        else:
+            if left_raw not in self.global_vars:
+                raise PassError(f"Не найдена глобальная переменная {left_raw}")
+            left = self.global_vars[left_raw]
+            if left is None:
+                raise PassError(f"Значение переменной {left_raw} не задано")
+        if FormatChecker.is_number(right_raw):
+            right = int(right_raw)
+        else:
+            if right_raw not in self.global_vars:
+                raise PassError(f"Не найдена глобальная переменная {right_raw}")
+            right = self.global_vars[right_raw]
+            if right is None:
+                raise PassError(f"Значение переменной {right_raw} не задано")
+        result_cond: bool = IF_OPS[op](left, right)
+        self.if_stack.append((IfOperation.IF, result_cond))
+
+    def __process_else(self, line: ParsedLine):
+        if line.get_label():
+            raise PassError(f"Нельзя указывать метку в ELSE")
+        if line.get_args():
+            raise PassError("Нельзя использовать операнды в ELSE")
+        if len(self.if_stack) == 0:
+            raise PassError("Использование ELSE без IF")
+        if self.if_stack[-1][0] == IfOperation.ELSE:
+            raise PassError("Использование два ELSE подряд")
+        old_cond = self.if_stack[-1][1]
+        new_cond = not old_cond
+        if old_cond is None:
+            new_cond = None
+        self.if_stack[-1] = (IfOperation.ELSE, new_cond)
+
+    def __process_endif(self, line: ParsedLine):
+        if line.get_label():
+            raise PassError(f"Нельзя указывать метку в ENDIF")
+        if line.get_args():
+            raise PassError("Нельзя использовать операнды в ENDIF")
+        if len(self.if_stack) == 0:
+            raise PassError("Использование ELSE без ENDIF")
+        self.if_stack.pop()
+    
+    def __is_in_if_or_output(self):
+        if len(self.if_stack) == 0:
+            return True
+        if self.if_stack[-1][1] is True:
+            return True
+        return False
