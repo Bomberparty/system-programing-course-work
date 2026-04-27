@@ -46,6 +46,11 @@ class MacroProcessor:
         self.current_macro_args = None
         self.call_stack = []
 
+        self.used_labels = []
+
+        self.level = 0
+        self.defined_labels = {}
+
     def copy(self):
         obj = MacroProcessor(self.source_code)
         obj.macro_table = self.macro_table.copy()
@@ -366,6 +371,8 @@ class MacroProcessor:
                 parts = arg.split('=', 1)
                 key = parts[0].strip()
                 value = parts[1].strip() if len(parts) > 1 else ''
+                if not(value):
+                    raise PassError("Некорректное значение ключевого параметра")
                 if not FormatChecker.is_name(key):
                     raise PassError(f"Некорректное имя ключевого параметра: '{key}'")
                 if key in kw_args:
@@ -405,6 +412,13 @@ class MacroProcessor:
 
         old_level = self.level
         old_current_labels = self.current_labels
+
+        # ---- ДОБАВИТЬ СОХРАНЕНИЕ КОНТЕКСТА ----
+        old_defined_labels = self.defined_labels.copy()   # копия
+        old_used_labels = self.used_labels.copy()
+        old_if_stack = self.if_stack.copy()
+        # ---------------------------------------
+
         self.current_labels = {}
         self.defined_labels = []
         self.used_labels = []
@@ -445,10 +459,17 @@ class MacroProcessor:
             if used_label not in self.defined_labels:
                 raise PassError(f"Обнаружено использование необъявленной метки {used_label}")
 
+            
+        # ---- ПЕРЕД ВОССТАНОВЛЕНИЕМ old_level И old_current_labels ----
+        # self.defined_labels = old_defined_labels
+        self.used_labels = old_used_labels
+        self.if_stack = old_if_stack
+        # --------------------------------------------------------------
+
         self.level = old_level
         self.current_labels = old_current_labels
-        self.defined_labels = []
-        self.used_labels = []
+        self.defined_labels = old_defined_labels
+        self.used_labels = old_used_labels
         self.current_macro_args = old_macro_args
         self.call_stack.pop()
 
@@ -549,6 +570,7 @@ class MacroProcessor:
             if line.get_label() in self.defined_labels:
                 raise PassError(f"Повторное объявление метки {line.get_label()} внутри макроса")
             self.defined_labels.append(line.get_label())
+        
         if not FormatChecker.is_assembler_word(line.get_command()):
             raise PassError(f"Неизвестный МКОП {line.get_command()}")
 

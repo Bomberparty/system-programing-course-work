@@ -11,7 +11,7 @@ class MainWindow:
     def __init__(self):
         self.root = tk.Tk()
         self.root.title("Макропроцессор")
-        self.root.resizable(False, False)
+        # self.root.resizable(False, False)
         # Устанавливаем базовый адекватный размер (если пользователь решит свернуть из полноэкранного)
         self.root.geometry("1200x800")
 
