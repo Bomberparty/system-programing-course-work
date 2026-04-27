@@ -49,6 +49,91 @@ class MacroProcessor:
         obj = MacroProcessor(self.source_code)
         obj.macro_table = self.macro_table.copy()
         return obj
+    
+    def _parse_condition(self, tokens: list[str]) -> tuple[str, str, str]:
+        if not tokens:
+            raise PassError("Условие AIF не может быть пустым")
+        if len(tokens) == 1:
+            token = tokens[0]
+            for op in IF_OPS.keys():
+                if op in token:
+                    parts = token.split(op, 1)
+                    if len(parts) == 2:
+                        return parts[0].strip(), op, parts[1].strip()
+            raise PassError(f"Не удалось распознать условие: '{token}'")
+        if len(tokens) == 3:
+            left, op, right = tokens
+            if op in IF_OPS:
+                return left, op, right
+            raise PassError(f"Неизвестный оператор: {op}")
+        raise PassError(f"Неверный формат условия AIF: {' '.join(tokens)}")
+
+    def _process_inner_macro_line(self, line: ParsedLine, current_idx: int,
+                                  body_list: list[ParsedLine],
+                                  label_index_map: dict[str, int]) -> int | None:
+        cmd = line.get_command()
+        # Обработка AGO
+        if cmd == "AGO":
+            if not self.level == 0:
+                raise PassError("AGO допустим только внутри макроса (уровень 0)")
+            args = line.get_args()
+            if len(args) != 1:
+                raise PassError("AGO требует один операнд - метку")
+            label = args[0]
+            if label not in label_index_map:
+                raise PassError(f"Метка '{label}' не найдена в макросе")
+            target = label_index_map[label]
+            if target <= current_idx:
+                raise PassError(f"Переход назад на метку '{label}' запрещён")
+            # Переход, не генерируем код
+            return target
+
+        # Обработка AIF
+        if cmd == "AIF":
+            if not self.level == 0:
+                raise PassError("AIF допустим только внутри макроса (уровень 0)")
+            args = line.get_args()
+            if len(args) < 2:
+                raise PassError("AIF: недостаточно операндов (нужно условие и метка)")
+            label = args[-1]
+            cond_tokens = args[:-1]
+            left_raw, op, right_raw = self._parse_condition(cond_tokens)
+
+            # Вычисление левой части
+            if FormatChecker.is_number(left_raw):
+                left_val = int(left_raw)
+            else:
+                if left_raw not in self.global_vars:
+                    raise PassError(f"Переменная '{left_raw}' не определена")
+                left_val = self.global_vars[left_raw]
+                if left_val is None:
+                    raise PassError(f"Переменная '{left_raw}' не инициализирована")
+
+            # Вычисление правой части
+            if FormatChecker.is_number(right_raw):
+                right_val = int(right_raw)
+            else:
+                if right_raw not in self.global_vars:
+                    raise PassError(f"Переменная '{right_raw}' не определена")
+                right_val = self.global_vars[right_raw]
+                if right_val is None:
+                    raise PassError(f"Переменная '{right_raw}' не инициализирована")
+
+            condition = IF_OPS[op](left_val, right_val)
+            if condition:
+                if label not in label_index_map:
+                    raise PassError(f"Метка '{label}' не найдена в макросе")
+                target = label_index_map[label]
+                if target <= current_idx:
+                    raise PassError(f"Переход назад на метку '{label}' запрещён")
+                return target
+            # Условие ложно – продолжить со следующей строки
+            return None
+
+        # Для всех остальных команд – обычная обработка
+        self.__second_pass_process_row(line, is_inner=True)
+        return None
+
 
     def first_pass(self):
         self.has_end = False
@@ -123,13 +208,16 @@ class MacroProcessor:
             self.macro_table.get_macro(self.cur_macro).add_line(line)
 
     def __first_pass_process_row(self, line: ParsedLine, is_inner: bool = False):
-        if line.get_command() == "END":
+        cmd = line.get_command()
+        if cmd == "END":
             self.__process_end_first(line)
-        elif line.get_command() == "MACRO":
+        elif cmd == "MACRO":
             self.__process_macro_first(line)
-        elif line.get_command() == "MEND":
+        elif cmd == "MEND":
             self.__process_mend_first(line)
-        elif not is_inner and line.get_command() and self.level == 0 in ['IF', 'ELSE', 'ENDIF']:
+        elif cmd in ("AIF", "AGO") and self.level == 0:
+            raise PassError(f"Нельзя использовать {cmd} вне макроса")
+        elif not is_inner and cmd and self.level == 0 and cmd in ('IF', 'ELSE', 'ENDIF'):
             raise PassError(f"Нельзя использовать директивы условной макрогенериции не внутри макроса")
         else:
             self.__process_other_first(line)
@@ -148,37 +236,46 @@ class MacroProcessor:
                 raise PassError(f"Строка {idx+1}: {e.get_msg()}")
 
     def __second_pass_process_row(self, line: ParsedLine, is_inner: bool = False):
-        if line.get_command() == "MACRO":
+        cmd = line.get_command()
+        if cmd == "MACRO":
             if self.if_stack:
                 raise PassError("Не разрешается объявления макроса внутри IF-ELSE-ENDIF")
             self.level += 1
             return
-        if line.get_command() == 'MEND':
+        if cmd == 'MEND':
             self.level -= 1
             return
-        if line.get_command() == 'END':
+        if cmd == 'END':
             self.__process_end_first(line)
             self.result.append(line)
             return
         if self.level > 0:
             return
 
-        if line.get_command() == "IF":
+        # Добавленная обработка AIF/AGO
+        if cmd in ("AIF", "AGO"):
+            if is_inner:
+                # Внутри макроса эти команды обрабатываются отдельно в _process_inner_macro_line
+                return
+            else:
+                raise PassError(f"Директива {cmd} допустима только внутри макроса")
+
+        if cmd == "IF":
             return self.__process_if_second(line)
-        if line.get_command() == "ELSE":
+        if cmd == "ELSE":
             return self.__process_else(line)
-        if line.get_command() == "ENDIF":
+        if cmd == "ENDIF":
             return self.__process_endif(line)
         if not self.__is_in_if_or_output():
             return
 
-        if line.get_command() == 'GLOBAL':
+        if cmd == 'GLOBAL':
             return self.__process_global_second(line)
-        if line.get_command() == 'SET':
+        if cmd == 'SET':
             return self.__process_set_second(line)
-        if line.get_command() == 'INC':
+        if cmd == 'INC':
             return self.__process_inc_second(line)
-        if self.macro_table.has_macro(line.get_command()):
+        if self.macro_table.has_macro(cmd):
             if is_inner:
                 raise PassError("Макровызовы внутри макросов запрещены")
             return self.__process_call_second(line)
@@ -241,12 +338,12 @@ class MacroProcessor:
     def __process_call_second(self, line: ParsedLine):
         if line.get_label():
             raise PassError("Нельзя использовать метки при макровызове")
-        
+
         macro = self.macro_table.get_macro(line.get_command())
-        
+
         # Копия параметров макроса (значения по умолчанию None)
         local_params = macro.params.copy()
-        
+
         # Обработка аргументов вызова
         raw_args = line.get_args()
         cleaned_args = []
@@ -254,11 +351,11 @@ class MacroProcessor:
             clean = arg.strip().strip(',')
             if clean:
                 cleaned_args.append(clean)
-        
+
         pos_args = []
         kw_args = {}
         has_keyword = False
-        
+
         for arg in cleaned_args:
             if '=' in arg:
                 has_keyword = True
@@ -274,34 +371,34 @@ class MacroProcessor:
                 if has_keyword:
                     raise PassError("Позиционный аргумент не может следовать за ключевым")
                 pos_args.append(arg)
-        
+
         param_names = list(macro.params.keys())
         if len(pos_args) > len(param_names):
             raise PassError("Слишком много позиционных аргументов")
-        
+
         for i, value in enumerate(pos_args):
             param_name = param_names[i]
             local_params[param_name] = value
-        
+
         for key, value in kw_args.items():
             if key not in local_params:
                 raise PassError(f"Неизвестный параметр макроса: '{key}'")
             if local_params[key] is not None:
                 raise PassError(f"Параметр '{key}' уже задан (позиционно)")
             local_params[key] = value
-        
+
         for param_name, param_value in local_params.items():
             if param_value is None:
                 raise PassError(f"Не задано значение для параметра '{param_name}'")
-        
+
         # Сохраняем параметры в контексте
         old_macro_args = getattr(self, 'current_macro_args', None)
         self.current_macro_args = local_params
-        
+
         # ----- ПРЕДОБРАБОТКА ТЕЛА МАКРОСА: подстановка аргументов -----
         body = macro.body
         substituted_body = [self.__substitute_args_in_line(inner_line) for inner_line in body]
-        
+
         old_level = self.level
         old_current_labels = self.current_labels
         self.current_labels = {}
@@ -309,26 +406,47 @@ class MacroProcessor:
         self.used_labels = []
         self.level = 0
         self.if_stack = []
-        
-        # Используем substituted_body во всех трёх циклах
+
+        # Первый проход: обработка вложенных макросов (MACRO/MEND)
         for inner_line in substituted_body:
             self.__preprocess_inner_line_second(inner_line)
+
+        # Второй проход: сбор меток и генерация уникальных имён
         for inner_line in substituted_body:
             self.__preprocess_collect_label(inner_line)
-        for inner_line in substituted_body:
-            self.__second_pass_process_row(inner_line, is_inner=True)
-        
+
+        # Построение карты оригинальных меток -> индекс в substituted_body
+        label_index_map = {}
+        for idx, inner_line in enumerate(substituted_body):
+            orig_label = inner_line.get_label()
+            if orig_label:
+                # Исключаем метки на AIF/AGO (они не являются целями перехода)
+                if inner_line.get_command() not in ('AIF', 'AGO'):
+                    label_index_map[orig_label] = idx
+
+        # Основной цикл выполнения с поддержкой переходов
+        idx = 0
+        while idx < len(substituted_body):
+            line_to_exec = substituted_body[idx]
+            new_idx = self._process_inner_macro_line(line_to_exec, idx, substituted_body, label_index_map)
+            if new_idx is not None:
+                idx = new_idx
+            else:
+                idx += 1
+
+        # Проверка сбалансированности условных блоков
         if len(self.if_stack):
             raise PassError("Не найден ENDIF")
         for used_label in self.used_labels:
             if used_label not in self.defined_labels:
                 raise PassError(f"Обнаружено использование необъявленной метки {used_label}")
-        
+
         self.level = old_level
         self.current_labels = old_current_labels
         self.defined_labels = []
         self.used_labels = []
         self.current_macro_args = old_macro_args
+
 
     def __substitute_args_in_line(self, line: ParsedLine) -> ParsedLine:
         if not hasattr(self, 'current_macro_args') or not self.current_macro_args:

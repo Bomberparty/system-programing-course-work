@@ -8,7 +8,9 @@ SYSTEM_WORDS = [
     "INC",
     "IF",
     "ELSE",
-    "ENDIF"
+    "ENDIF",
+    "AIF",
+    "AGO"
 ]
 
 ASSEMBLY_WORDS = [
