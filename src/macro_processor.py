@@ -277,8 +277,8 @@ class MacroProcessor:
         if cmd == 'INC':
             return self.__process_inc_second(line)
         if self.macro_table.has_macro(cmd):
-            if is_inner:
-                raise PassError("Макровызовы внутри макросов запрещены")
+            # if is_inner:
+            #     raise PassError("Макровызовы внутри макросов запрещены")
             return self.__process_call_second(line)
         self.__process_other_second(line)
 
