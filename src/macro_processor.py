@@ -44,6 +44,7 @@ class MacroProcessor:
         self.current_labels = {}
         self.if_stack = []
         self.current_macro_args = None
+        self.call_stack = []
 
     def copy(self):
         obj = MacroProcessor(self.source_code)
@@ -340,6 +341,9 @@ class MacroProcessor:
             raise PassError("Нельзя использовать метки при макровызове")
 
         macro = self.macro_table.get_macro(line.get_command())
+        if macro.name in self.call_stack:
+            raise PassError("Обнаружена рекурсия")
+        self.call_stack.append(macro.name)
 
         # Копия параметров макроса (значения по умолчанию None)
         local_params = macro.params.copy()
@@ -446,6 +450,7 @@ class MacroProcessor:
         self.defined_labels = []
         self.used_labels = []
         self.current_macro_args = old_macro_args
+        self.call_stack.pop()
 
 
     def __substitute_args_in_line(self, line: ParsedLine) -> ParsedLine:
