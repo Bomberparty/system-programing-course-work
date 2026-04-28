@@ -184,27 +184,41 @@ class MacroProcessor:
             if clean:
                 cleaned_args.append(clean)
 
-        # Обработка параметров с возможным значением по умолчанию
+        positional = []
+        keyword = {}
+        kw_section = False
+
         for arg in cleaned_args:
             if '=' in arg:
-                # Формат: имя=значение
+                kw_section = True
                 parts = arg.split('=', 1)
                 param_name = parts[0].strip()
                 default_value = parts[1].strip() if len(parts) > 1 else ''
-                # Пустое значение по умолчанию разрешено (пустая строка)
+                if not FormatChecker.is_name(param_name):
+                    raise PassError(f"Некорректное имя параметра макроса: '{param_name}'")
+                if FormatChecker.is_keyword(param_name):
+                    raise PassError(f"Имя параметра макроса зарезервировано: '{param_name}'")
+                if param_name in positional:
+                    raise PassError(f"Параметр '{param_name}' уже определён как позиционный")
+                if param_name in keyword:
+                    raise PassError(f"Параметр '{param_name}' указан несколько раз")
+                keyword[param_name] = default_value
             else:
+                if kw_section:
+                    raise PassError("Позиционный параметр не может следовать за ключевым")
                 param_name = arg
-                default_value = None
+                if not FormatChecker.is_name(param_name):
+                    raise PassError(f"Некорректное имя параметра макроса: '{param_name}'")
+                if FormatChecker.is_keyword(param_name):
+                    raise PassError(f"Имя параметра макроса зарезервировано: '{param_name}'")
+                if param_name in positional:
+                    raise PassError(f"Параметр '{param_name}' указан несколько раз")
+                if param_name in keyword:
+                    raise PassError(f"Параметр '{param_name}' уже определён как ключевой")
+                positional.append(param_name)
 
-            if not FormatChecker.is_name(param_name):
-                raise PassError(f"Некорректное имя параметра макроса: '{param_name}'")
-            if FormatChecker.is_keyword(param_name):
-                raise PassError(f"Имя параметра макроса зарезервировано: '{param_name}'")
-            if default_value is not None:
-                # Значение по умолчанию сохраняется как строка (без дополнительной проверки)
-                macro.params[param_name] = default_value
-            else:
-                macro.params[param_name] = None        
+        macro.positional_params = positional
+        macro.keyword_defaults = keyword
         self.cur_macro = line.get_label()
 
     def __process_mend_first(self, line: ParsedLine):
@@ -362,10 +376,7 @@ class MacroProcessor:
             raise PassError("Обнаружена рекурсия")
         self.call_stack.append(macro.name)
 
-        # Копия параметров макроса (значения по умолчанию None)
-        local_params = macro.params.copy()
-
-        # Обработка аргументов вызова
+        # Разбор аргументов вызова
         raw_args = line.get_args()
         cleaned_args = []
         for arg in raw_args:
@@ -373,54 +384,55 @@ class MacroProcessor:
             if clean:
                 cleaned_args.append(clean)
 
-        pos_args = []
-        kw_args = {}
-        has_keyword = False
+        pos_call_args = []
+        kw_call_args = {}
+        kw_section = False
 
         for arg in cleaned_args:
             if '=' in arg:
-                has_keyword = True
+                kw_section = True
                 parts = arg.split('=', 1)
                 key = parts[0].strip()
                 value = parts[1].strip() if len(parts) > 1 else ''
-                if not(value):
-                    raise PassError("Некорректное значение ключевого параметра")
+                if not value:
+                    raise PassError(f"Некорректное значение ключевого параметра '{key}'")
                 if not FormatChecker.is_name(key):
                     raise PassError(f"Некорректное имя ключевого параметра: '{key}'")
-                if key in kw_args:
+                if key in kw_call_args:
                     raise PassError(f"Параметр '{key}' указан несколько раз")
-                kw_args[key] = value
+                kw_call_args[key] = value
             else:
-                if has_keyword:
+                if kw_section:
                     raise PassError("Позиционный аргумент не может следовать за ключевым")
-                pos_args.append(arg)
+                pos_call_args.append(arg)
 
-        param_names = list(macro.params.keys())
-        if len(pos_args) > len(param_names):
-            raise PassError("Слишком много позиционных аргументов")
+        # Проверка количества позиционных аргументов
+        if len(pos_call_args) != len(macro.positional_params):
+            raise PassError(f"Неверное количество позиционных аргументов: ожидалось {len(macro.positional_params)}, получено {len(pos_call_args)}")
 
-        for i, value in enumerate(pos_args):
-            param_name = param_names[i]
-            local_params[param_name] = value
+        # Сбор значений параметров
+        arg_values = {}
 
-        for key, value in kw_args.items():
-            if key not in local_params:
-                raise PassError(f"Неизвестный параметр макроса: '{key}'")
-            if local_params[key] is not None:
-                raise PassError(f"Параметр '{key}' уже задан (позиционно)")
-            local_params[key] = value
+        # Позиционные
+        for idx, param_name in enumerate(macro.positional_params):
+            arg_values[param_name] = pos_call_args[idx]
 
-        for param_name, param_value in local_params.items():
-            if param_value is None:
-                default = macro.params.get(param_name)
-                if default is not None:
-                    local_params[param_name] = default
-                else:
-                    raise PassError(f"Не задано значение для параметра '{param_name}'")
-                    
+        # Ключевые
+        for kw_name, kw_val in kw_call_args.items():
+            if kw_name not in macro.keyword_defaults:
+                raise PassError(f"Неизвестный ключевой параметр: '{kw_name}'")
+            if kw_name in arg_values:
+                raise PassError(f"Параметр '{kw_name}' уже задан")
+            arg_values[kw_name] = kw_val
+
+        # Заполнение недостающих ключевых параметров значениями по умолчанию
+        for kw_name, default_val in macro.keyword_defaults.items():
+            if kw_name not in arg_values:
+                arg_values[kw_name] = default_val
+
         # Сохраняем параметры в контексте
         old_macro_args = getattr(self, 'current_macro_args', None)
-        self.current_macro_args = local_params
+        self.current_macro_args = arg_values
 
         # ----- ПРЕДОБРАБОТКА ТЕЛА МАКРОСА: подстановка аргументов -----
         body = macro.body
@@ -429,11 +441,9 @@ class MacroProcessor:
         old_level = self.level
         old_current_labels = self.current_labels
 
-        # ---- ДОБАВИТЬ СОХРАНЕНИЕ КОНТЕКСТА ----
-        old_defined_labels = self.defined_labels.copy()   # копия
+        old_defined_labels = self.defined_labels.copy()
         old_used_labels = self.used_labels.copy()
         old_if_stack = self.if_stack.copy()
-        # ---------------------------------------
 
         self.current_labels = {}
         self.defined_labels = []
@@ -454,7 +464,6 @@ class MacroProcessor:
         for idx, inner_line in enumerate(substituted_body):
             orig_label = inner_line.get_label()
             if orig_label:
-                # Исключаем метки на AIF/AGO (они не являются целями перехода)
                 if inner_line.get_command() not in ('AIF', 'AGO'):
                     label_index_map[orig_label] = idx
 
@@ -475,13 +484,9 @@ class MacroProcessor:
             if used_label not in self.defined_labels:
                 raise PassError(f"Обнаружено использование необъявленной метки {used_label}")
 
-            
-        # ---- ПЕРЕД ВОССТАНОВЛЕНИЕМ old_level И old_current_labels ----
-        # self.defined_labels = old_defined_labels
+        # Восстановление контекста
         self.used_labels = old_used_labels
         self.if_stack = old_if_stack
-        # --------------------------------------------------------------
-
         self.level = old_level
         self.current_labels = old_current_labels
         self.defined_labels = old_defined_labels
@@ -494,16 +499,21 @@ class MacroProcessor:
         if not hasattr(self, 'current_macro_args') or not self.current_macro_args:
             return line
 
+        # Подстановка в метке
+        new_label = line.get_label()
+        if new_label and new_label in self.current_macro_args:
+            new_label = str(self.current_macro_args[new_label])
+
+        # Подстановка в аргументах
         new_args = []
         for arg in line.get_args():
-            # arg — строка; если она совпадает с именем параметра, подставляем значение
             if arg in self.current_macro_args:
                 new_args.append(str(self.current_macro_args[arg]))
             else:
                 new_args.append(arg)
 
         return ParsedLine(
-            line.get_label(),
+            new_label,
             line.get_command(),
             new_args,
             line.get_source()
