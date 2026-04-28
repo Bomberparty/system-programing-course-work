@@ -183,16 +183,28 @@ class MacroProcessor:
             clean = arg.strip().strip(',')
             if clean:
                 cleaned_args.append(clean)
-        
+
+        # Обработка параметров с возможным значением по умолчанию
         for arg in cleaned_args:
-            if not FormatChecker.is_name(arg):
-                raise PassError(f"Некорректное имя параметра макроса: '{arg}'")
-            if FormatChecker.is_keyword(arg):
-                raise PassError(f"Имя параметра макроса зарезервировано: '{arg}'")
-        
-        for arg in cleaned_args:
-            macro.params[arg] = None
-        
+            if '=' in arg:
+                # Формат: имя=значение
+                parts = arg.split('=', 1)
+                param_name = parts[0].strip()
+                default_value = parts[1].strip() if len(parts) > 1 else ''
+                # Пустое значение по умолчанию разрешено (пустая строка)
+            else:
+                param_name = arg
+                default_value = None
+
+            if not FormatChecker.is_name(param_name):
+                raise PassError(f"Некорректное имя параметра макроса: '{param_name}'")
+            if FormatChecker.is_keyword(param_name):
+                raise PassError(f"Имя параметра макроса зарезервировано: '{param_name}'")
+            if default_value is not None:
+                # Значение по умолчанию сохраняется как строка (без дополнительной проверки)
+                macro.params[param_name] = default_value
+            else:
+                macro.params[param_name] = None        
         self.cur_macro = line.get_label()
 
     def __process_mend_first(self, line: ParsedLine):
@@ -400,8 +412,12 @@ class MacroProcessor:
 
         for param_name, param_value in local_params.items():
             if param_value is None:
-                raise PassError(f"Не задано значение для параметра '{param_name}'")
-
+                default = macro.params.get(param_name)
+                if default is not None:
+                    local_params[param_name] = default
+                else:
+                    raise PassError(f"Не задано значение для параметра '{param_name}'")
+                    
         # Сохраняем параметры в контексте
         old_macro_args = getattr(self, 'current_macro_args', None)
         self.current_macro_args = local_params
