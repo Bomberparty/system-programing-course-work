@@ -604,6 +604,9 @@ class MacroProcessor:
 
         args = []
         for arg in line.get_args():
+            if arg.startswith('"') and arg.endswith('"'):
+                args.append(arg)
+                continue
             if FormatChecker.is_keyword(arg):
                 raise PassError(f"Использование ключевого слова '{arg}' в качестве операнда")
             if self.macro_table.has_macro(arg):
