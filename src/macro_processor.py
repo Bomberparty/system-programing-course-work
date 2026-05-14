@@ -90,27 +90,6 @@ class MacroProcessor:
         return ParsedLine(new_label, new_cmd, new_args, line.get_source())
 
     # ------------------------------------------------------------------
-    # Разбор условия для AIF
-    # ------------------------------------------------------------------
-    def _parse_condition(self, tokens: list[str]) -> tuple[str, str, str]:
-        if not tokens:
-            raise PassError("Условие AIF не может быть пустым")
-        if len(tokens) == 1:
-            token = tokens[0]
-            for op in IF_OPS.keys():
-                if op in token:
-                    parts = token.split(op, 1)
-                    if len(parts) == 2:
-                        return parts[0].strip(), op, parts[1].strip()
-            raise PassError(f"Не удалось распознать условие: '{token}'")
-        if len(tokens) == 3:
-            left, op, right = tokens
-            if op in IF_OPS:
-                return left, op, right
-            raise PassError(f"Неизвестный оператор: {op}")
-        raise PassError(f"Неверный формат условия AIF: {' '.join(tokens)}")
-
-    # ------------------------------------------------------------------
     # Обработка строки внутри макроса (второй проход, поддержка AGO/AIF)
     # ------------------------------------------------------------------
     def _process_inner_macro_line(self, line: ParsedLine, current_idx: int,
