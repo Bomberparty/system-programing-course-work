@@ -55,7 +55,43 @@ class MacroProcessor:
         obj = MacroProcessor(self.source_code)
         obj.macro_table = self.macro_table.copy()
         return obj
-    
+
+    # ------------------------------------------------------------------
+    # Вспомогательные методы для подстановки параметров
+    # ------------------------------------------------------------------
+    def _substitute_string(self, s: Optional[str]) -> Optional[str]:
+        """Заменяет в строке s имя параметра на его значение,
+        если строка целиком является именем параметра,
+        или для формата 'ключ=значение' заменяет значение.
+        """
+        if s is None or not self.current_macro_args:
+            return s
+
+        # Полная замена строки как параметра
+        if s in self.current_macro_args:
+            return str(self.current_macro_args[s])
+
+        # Обработка ключевого аргумента вида key=value
+        if '=' in s:
+            key, val = s.split('=', 1)
+            if val in self.current_macro_args:
+                val = str(self.current_macro_args[val])
+            return f"{key}={val}"
+
+        return s
+
+    def _substitute_line(self, line: ParsedLine) -> ParsedLine:
+        """Возвращает новую строку, в которой произведена подстановка параметров
+        в метке, команде и аргументах.
+        """
+        new_label = self._substitute_string(line.get_label())
+        new_cmd = self._substitute_string(line.get_command())
+        new_args = [self._substitute_string(arg) for arg in line.get_args()]
+        return ParsedLine(new_label, new_cmd, new_args, line.get_source())
+
+    # ------------------------------------------------------------------
+    # Разбор условия для AIF
+    # ------------------------------------------------------------------
     def _parse_condition(self, tokens: list[str]) -> tuple[str, str, str]:
         if not tokens:
             raise PassError("Условие AIF не может быть пустым")
@@ -74,9 +110,15 @@ class MacroProcessor:
             raise PassError(f"Неизвестный оператор: {op}")
         raise PassError(f"Неверный формат условия AIF: {' '.join(tokens)}")
 
+    # ------------------------------------------------------------------
+    # Обработка строки внутри макроса (второй проход, поддержка AGO/AIF)
+    # ------------------------------------------------------------------
     def _process_inner_macro_line(self, line: ParsedLine, current_idx: int,
                                   body_list: list[ParsedLine],
                                   label_index_map: dict[str, int]) -> int | None:
+        # Подстановка параметров в текущей строке
+        line = self._substitute_line(line)
+
         cmd = line.get_command()
         # Обработка AGO
         if cmd == "AGO":
@@ -91,7 +133,6 @@ class MacroProcessor:
             target = label_index_map[label]
             if target <= current_idx:
                 raise PassError(f"Переход назад на метку '{label}' запрещён")
-            # Переход, не генерируем код
             return target
 
         # Обработка AIF
@@ -133,14 +174,15 @@ class MacroProcessor:
                 if target <= current_idx:
                     raise PassError(f"Переход назад на метку '{label}' запрещён")
                 return target
-            # Условие ложно – продолжить со следующей строки
             return None
 
-        # Для всех остальных команд – обычная обработка
+        # Обычная команда – передаём дальше
         self.__second_pass_process_row(line, is_inner=True)
         return None
 
-
+    # ------------------------------------------------------------------
+    # Первый проход
+    # ------------------------------------------------------------------
     def first_pass(self):
         self.has_end = False
         for idx, line in enumerate(self.source_code):
@@ -173,10 +215,10 @@ class MacroProcessor:
             raise PassError(f"Имя макроса зарезервировано: {line.get_label()}")
         if self.macro_table.has_macro(line.get_label()):
             raise PassError(f"Невозможно объявить макрос: найден макрос с именем {line.get_label()}")
-        
+
         self.macro_table.add_macro(line.get_label())
         macro = self.macro_table.get_macro(line.get_label())
-        
+
         raw_args = line.get_args()
         cleaned_args = []
         for arg in raw_args:
@@ -193,7 +235,9 @@ class MacroProcessor:
                 kw_section = True
                 parts = arg.split('=', 1)
                 param_name = parts[0].strip()
-                default_value = parts[1].strip() if len(parts) > 1 else ''
+                if len(parts) == 1 or not parts[1].strip():
+                    raise PassError(f"Отсутствует значение для ключевого параметра '{param_name}'")
+                default_value = parts[1].strip()
                 if not FormatChecker.is_name(param_name):
                     raise PassError(f"Некорректное имя параметра макроса: '{param_name}'")
                 if FormatChecker.is_keyword(param_name):
@@ -254,6 +298,9 @@ class MacroProcessor:
         else:
             self.__process_other_first(line)
 
+    # ------------------------------------------------------------------
+    # Второй проход
+    # ------------------------------------------------------------------
     def second_pass(self):
         self.has_end = False
         for idx, line in enumerate(self.source_code):
@@ -284,10 +331,8 @@ class MacroProcessor:
         if self.level > 0:
             return
 
-        # Добавленная обработка AIF/AGO
         if cmd in ("AIF", "AGO"):
             if is_inner:
-                # Внутри макроса эти команды обрабатываются отдельно в _process_inner_macro_line
                 return
             else:
                 raise PassError(f"Директива {cmd} допустима только внутри макроса")
@@ -308,11 +353,12 @@ class MacroProcessor:
         if cmd == 'INC':
             return self.__process_inc_second(line)
         if self.macro_table.has_macro(cmd):
-            # if is_inner:
-            #     raise PassError("Макровызовы внутри макросов запрещены")
             return self.__process_call_second(line)
         self.__process_other_second(line)
 
+    # ------------------------------------------------------------------
+    # Обработка глобальных переменных
+    # ------------------------------------------------------------------
     def __process_global_second(self, line: ParsedLine):
         if line.get_label():
             raise PassError("Нельзя указывать метку при объявлении глобальной переменной")
@@ -367,6 +413,9 @@ class MacroProcessor:
             raise PassError(f"Глобальная переменная {name} не найдена")
         self.global_vars[name] += 1
 
+    # ------------------------------------------------------------------
+    # Обработка вызова макроса (второй проход)
+    # ------------------------------------------------------------------
     def __process_call_second(self, line: ParsedLine):
         if line.get_label():
             raise PassError("Нельзя использовать метки при макровызове")
@@ -376,7 +425,7 @@ class MacroProcessor:
             raise PassError("Обнаружена рекурсия")
         self.call_stack.append(macro.name)
 
-        # Разбор аргументов вызова
+        # 1. Получаем сырые аргументы вызова
         raw_args = line.get_args()
         cleaned_args = []
         for arg in raw_args:
@@ -384,11 +433,17 @@ class MacroProcessor:
             if clean:
                 cleaned_args.append(clean)
 
+        # 2. Подстановка параметров в аргументах (с учётом текущего контекста)
+        substituted_args = []
+        for arg in cleaned_args:
+            substituted_args.append(self._substitute_string(arg))
+
+        # 3. Разбор на позиционные и ключевые
         pos_call_args = []
         kw_call_args = {}
         kw_section = False
 
-        for arg in cleaned_args:
+        for arg in substituted_args:
             if '=' in arg:
                 kw_section = True
                 parts = arg.split('=', 1)
@@ -410,14 +465,11 @@ class MacroProcessor:
         if len(pos_call_args) != len(macro.positional_params):
             raise PassError(f"Неверное количество позиционных аргументов: ожидалось {len(macro.positional_params)}, получено {len(pos_call_args)}")
 
-        # Сбор значений параметров
+        # 4. Формирование словаря значений параметров
         arg_values = {}
-
-        # Позиционные
         for idx, param_name in enumerate(macro.positional_params):
             arg_values[param_name] = pos_call_args[idx]
 
-        # Ключевые
         for kw_name, kw_val in kw_call_args.items():
             if kw_name not in macro.keyword_defaults:
                 raise PassError(f"Неизвестный ключевой параметр: '{kw_name}'")
@@ -425,22 +477,19 @@ class MacroProcessor:
                 raise PassError(f"Параметр '{kw_name}' уже задан")
             arg_values[kw_name] = kw_val
 
-        # Заполнение недостающих ключевых параметров значениями по умолчанию
         for kw_name, default_val in macro.keyword_defaults.items():
             if kw_name not in arg_values:
                 arg_values[kw_name] = default_val
 
-        # Сохраняем параметры в контексте
+        # 5. Сохраняем контекст и устанавливаем новый
         old_macro_args = getattr(self, 'current_macro_args', None)
         self.current_macro_args = arg_values
 
-        # ----- ПРЕДОБРАБОТКА ТЕЛА МАКРОСА: подстановка аргументов -----
+        # 6. Работа с телом макроса (без предварительной подстановки)
         body = macro.body
-        substituted_body = [self.__substitute_args_in_line(inner_line) for inner_line in body]
 
         old_level = self.level
         old_current_labels = self.current_labels
-
         old_defined_labels = self.defined_labels.copy()
         old_used_labels = self.used_labels.copy()
         old_if_stack = self.if_stack.copy()
@@ -451,27 +500,27 @@ class MacroProcessor:
         self.level = 0
         self.if_stack = []
 
-        # Первый проход: обработка вложенных макросов (MACRO/MEND)
-        for inner_line in substituted_body:
+        # 6a. Первый проход: обработка вложенных макросов (MACRO/MEND)
+        for inner_line in body:
             self.__preprocess_inner_line_second(inner_line)
 
-        # Второй проход: сбор меток и генерация уникальных имён
-        for inner_line in substituted_body:
+        # 6b. Второй проход: сбор меток (с подстановкой) и генерация уникальных имён
+        for inner_line in body:
             self.__preprocess_collect_label(inner_line)
 
-        # Построение карты оригинальных меток -> индекс в substituted_body
+        # 6c. Построение карты меток для переходов (AGO/AIF) – с подстановкой
         label_index_map = {}
-        for idx, inner_line in enumerate(substituted_body):
-            orig_label = inner_line.get_label()
-            if orig_label:
-                if inner_line.get_command() not in ('AIF', 'AGO'):
-                    label_index_map[orig_label] = idx
+        for idx, inner_line in enumerate(body):
+            sub_line = self._substitute_line(inner_line)
+            orig_label = sub_line.get_label()
+            if orig_label and sub_line.get_command() not in ('AIF', 'AGO'):
+                label_index_map[orig_label] = idx
 
-        # Основной цикл выполнения с поддержкой переходов
+        # 6d. Основной цикл выполнения с поддержкой переходов
         idx = 0
-        while idx < len(substituted_body):
-            line_to_exec = substituted_body[idx]
-            new_idx = self._process_inner_macro_line(line_to_exec, idx, substituted_body, label_index_map)
+        while idx < len(body):
+            line_to_exec = body[idx]
+            new_idx = self._process_inner_macro_line(line_to_exec, idx, body, label_index_map)
             if new_idx is not None:
                 idx = new_idx
             else:
@@ -484,7 +533,7 @@ class MacroProcessor:
             if used_label not in self.defined_labels:
                 raise PassError(f"Обнаружено использование необъявленной метки {used_label}")
 
-        # Восстановление контекста
+        # 7. Восстановление контекста
         self.used_labels = old_used_labels
         self.if_stack = old_if_stack
         self.level = old_level
@@ -494,31 +543,9 @@ class MacroProcessor:
         self.current_macro_args = old_macro_args
         self.call_stack.pop()
 
-
-    def __substitute_args_in_line(self, line: ParsedLine) -> ParsedLine:
-        if not hasattr(self, 'current_macro_args') or not self.current_macro_args:
-            return line
-
-        # Подстановка в метке
-        new_label = line.get_label()
-        if new_label and new_label in self.current_macro_args:
-            new_label = str(self.current_macro_args[new_label])
-
-        # Подстановка в аргументах
-        new_args = []
-        for arg in line.get_args():
-            if arg in self.current_macro_args:
-                new_args.append(str(self.current_macro_args[arg]))
-            else:
-                new_args.append(arg)
-
-        return ParsedLine(
-            new_label,
-            line.get_command(),
-            new_args,
-            line.get_source()
-        )
-
+    # ------------------------------------------------------------------
+    # Вспомогательные методы для обработки тела макроса
+    # ------------------------------------------------------------------
     def __preprocess_inner_line_second(self, line: ParsedLine):
         if line.get_command() == "MACRO":
             self.__process_macro_first(line)
@@ -540,16 +567,24 @@ class MacroProcessor:
             return
         if self.macro_table.has_macro(line.get_command()):
             return
-        if not line.get_label():
+        # Подставляем параметры в метку, чтобы правильно генерировать уникальное имя
+        sub_line = self._substitute_line(line)
+        label = sub_line.get_label()
+        if not label:
             return
-        if line.get_label() in self.current_labels:
+        if label in self.current_labels:
             return
-            # raise PassError(f"Повторное использование метки {line.get_label()} внутри макроса")
-        count = self.label_counters.get(line.get_label(), 0) + 1
-        self.label_counters[line.get_label()] = count
-        self.current_labels[line.get_label()] = f"{line.get_label()}_GENERATED_{count}"
+        count = self.label_counters.get(label, 0) + 1
+        self.label_counters[label] = count
+        self.current_labels[label] = f"{label}_GENERATED_{count}"
 
+    # ------------------------------------------------------------------
+    # Обработка обычных (нема́кросных) инструкций
+    # ------------------------------------------------------------------
     def __process_other_second(self, line: ParsedLine):
+        # Перед обработкой применяем подстановку параметров
+        line = self._substitute_line(line)
+
         command = line.get_command()
         if not FormatChecker.is_name(command):
             raise PassError(f"Некорректное имя МКОП: {command}")
@@ -566,6 +601,7 @@ class MacroProcessor:
                 raise PassError("Использование глобальной переменной в качестве метки")
             if self.macro_table.has_macro(line.get_label()):
                 raise PassError("Использование макроса в качестве метки")
+
         args = []
         for arg in line.get_args():
             if FormatChecker.is_keyword(arg):
@@ -580,23 +616,16 @@ class MacroProcessor:
                 args.append(self.current_labels[arg])
                 self.used_labels.append(arg)
             else:
+                # ---- ИСПРАВЛЕНИЕ: проверка, что операнд является числом ----
+                if not FormatChecker.is_number(arg):
+                    raise PassError(f"Недопустимый операнд: '{arg}' (не число, не переменная, не метка)")
                 args.append(arg)
-        
-        # Подстановка параметров макроса
-        if hasattr(self, 'current_macro_args') and self.current_macro_args:
-            new_args = []
-            for arg in args:
-                if isinstance(arg, str) and arg in self.current_macro_args:
-                    new_args.append(str(self.current_macro_args[arg]))
-                else:
-                    new_args.append(arg)
-            args = new_args
-        
+
         if line.get_label() in self.current_labels:
             if line.get_label() in self.defined_labels:
                 raise PassError(f"Повторное объявление метки {line.get_label()} внутри макроса")
             self.defined_labels.append(line.get_label())
-        
+
         if not FormatChecker.is_assembler_word(line.get_command()):
             raise PassError(f"Неизвестный МКОП {line.get_command()}")
 
@@ -609,6 +638,9 @@ class MacroProcessor:
 
         self.result.append(final_line)
 
+    # ------------------------------------------------------------------
+    # Получение результата
+    # ------------------------------------------------------------------
     def get_result(self) -> list[str]:
         result = []
         for line in self.result:
@@ -624,6 +656,9 @@ class MacroProcessor:
             res.append((name, value))
         return res
 
+    # ------------------------------------------------------------------
+    # Обработка IF-ELSE-ENDIF
+    # ------------------------------------------------------------------
     def __process_if_second(self, line: ParsedLine):
         if not self.__is_in_if_or_output():
             self.if_stack.append((IfOperation.IF, None))
@@ -680,10 +715,8 @@ class MacroProcessor:
         if len(self.if_stack) == 0:
             raise PassError("Использование ELSE без ENDIF")
         self.if_stack.pop()
-    
+
     def __is_in_if_or_output(self):
         if len(self.if_stack) == 0:
             return True
-        if self.if_stack[-1][1] is True:
-            return True
-        return False
+        return self.if_stack[-1][1] is True
