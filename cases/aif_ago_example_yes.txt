@@ -3,19 +3,16 @@ GLOBAL A 0
 
 
 MACROS1 MACRO
-
 AIF A == 1 L1
-
 JMP 4
-
-L1: JMP 5
-
+L1: JMP A
 INC A
-
 MEND
 
 MACROS1
-
 MACROS1
 
 END
+
+
+
