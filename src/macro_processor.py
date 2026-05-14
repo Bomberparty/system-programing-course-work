@@ -140,11 +140,15 @@ class MacroProcessor:
             if not self.level == 0:
                 raise PassError("AIF допустим только внутри макроса (уровень 0)")
             args = line.get_args()
-            if len(args) < 2:
-                raise PassError("AIF: недостаточно операндов (нужно условие и метка)")
-            label = args[-1]
-            cond_tokens = args[:-1]
-            left_raw, op, right_raw = self._parse_condition(cond_tokens)
+            if line.get_label():
+                raise PassError("Нельзя указывать метку в AIF")
+            if len(line.get_args()) < 4:
+                raise PassError("Не хватает операндов в AIF")
+            if len(line.get_args()) > 4:
+                raise PassError("Слишком много операндов в AIF")
+            left_raw, op, right_raw, label = line.get_args()
+            if op not in IF_OPS:
+                raise PassError(f"Неизвестный логический оператор {op}")
 
             # Вычисление левой части
             if FormatChecker.is_number(left_raw):
