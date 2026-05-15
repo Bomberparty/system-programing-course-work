@@ -220,7 +220,7 @@ class MacroProcessor:
                 param_name = parts[0].strip()
                 param_val = parts[1].strip()
                 if len(parts) == 1 or not param_val:
-                    raise PassError(f"Отсутствует значение для ключевого параметра '{param_name}'")
+                    raise PassError(f"Отсутствует значение по умолчанию для ключевого параметра '{param_name}'")
                 if not FormatChecker.is_number(param_val):
                     raise PassError(
                         f"Некорректное значение '{param_val}' ключевого параметра '{param_name}'. Можно только числа!"
