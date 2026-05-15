@@ -218,9 +218,14 @@ class MacroProcessor:
                 kw_section = True
                 parts = arg.split('=', 1)
                 param_name = parts[0].strip()
-                if len(parts) == 1 or not parts[1].strip():
+                param_val = parts[1].strip()
+                if len(parts) == 1 or not param_val:
                     raise PassError(f"Отсутствует значение для ключевого параметра '{param_name}'")
-                default_value = parts[1].strip()
+                if not FormatChecker.is_number(param_val):
+                    raise PassError(
+                        f"Некорректное значение '{param_val}' ключевого параметра '{param_name}'. Можно только числа!"
+                    )
+                default_value = str(int(param_val))
                 if not FormatChecker.is_name(param_name):
                     raise PassError(f"Некорректное имя параметра макроса: '{param_name}'")
                 if FormatChecker.is_keyword(param_name):
